@@ -61,7 +61,7 @@ pub(super) fn escape_text(text: &str, line_start: LineStart, in_link: bool) -> S
             }
             '&' => is_entity(rest),
             // A link after this would become an image.
-            '!' => matches!(next, None | Some('w' | 'W')),
+            '!' => next.is_none() || (!in_link && !bare_url(&rest[1..]).is_empty()),
             _ => marker == Some(i),
         };
         if escape {

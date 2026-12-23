@@ -536,7 +536,9 @@ fn emit_code(el: ElementRef<'_>, state: &mut State) {
         return;
     }
     let fence = "`".repeat(count_max_consecutive_backticks(&text) + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') {
+    // Renderers remove one space from each side when both sides have one.
+    let edge_spaces = text.starts_with(' ') && text.ends_with(' ');
+    let pad = if edge_spaces || text.starts_with('`') || text.ends_with('`') {
         " "
     } else {
         ""
@@ -1383,6 +1385,32 @@ mod tests {
             ("<b>a.<i>(b)</i></b>", "**a. *(b)***"),
         ] {
             assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn code_keeps_the_spaces_at_its_edges() {
+        assert_eq!(md("a<code> b </code>c"), "a`  b  `c");
+        assert_eq!(md("a<code> b</code>c"), "a` b`c");
+    }
+
+    #[test]
+    fn an_exclamation_mark_before_a_url_does_not_make_an_image() {
+        for (html, expected) in [
+            (
+                "<p>!https://e.com/?a=&amp;copy;x</p>",
+                r"\![https://e.com/?a=\&copy;x](https://e.com/?a=&amp;copy;x)",
+            ),
+            ("<p>!www.e.com</p>", r"\![www.e.com](http://www.e.com)"),
+            ("<p>!https://e.com</p>", r"\!<https://e.com>"),
+            ("<p>!hello</p>", "!hello"),
+        ] {
+            let doc = Html::parse_document(html);
+            assert_eq!(
+                element_to_escaped_markdown(doc.root_element()),
+                expected,
+                "{html}"
+            );
         }
     }
 
