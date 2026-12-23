@@ -21,11 +21,17 @@ fn write_markdown(root: ElementRef<'_>, escape_text: bool) -> String {
         ..State::default()
     };
     emit_children(root, &mut state);
-    finalize(state.buf).replace(KEEP_LINE, "")
+    let markdown = finalize(state.buf);
+    let lines: Vec<&str> = markdown
+        .lines()
+        .map(|line| line.strip_suffix(KEEP_LINE).unwrap_or(line))
+        .collect();
+    lines.join("\n")
 }
 
 /// Ends each line of a code block until the document is complete, so that [`finalize`] keeps the
-/// line's trailing spaces, or a blank line. A Unicode noncharacter, which no page has a use for.
+/// line's trailing spaces, or a blank line. It is a Unicode noncharacter, and inline text drops it
+/// before escaping, so a page cannot use it to hide Markdown.
 const KEEP_LINE: char = '\u{FDD0}';
 
 fn finalize(buf: String) -> String {
@@ -202,7 +208,7 @@ fn normalize_inline_text(s: &str) -> String {
                 out.push(' ');
                 last_was_space = true;
             }
-        } else {
+        } else if ch != KEEP_LINE {
             out.push(ch);
             last_was_space = false;
         }

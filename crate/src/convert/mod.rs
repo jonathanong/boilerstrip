@@ -202,6 +202,16 @@ mod tests {
     }
 
     #[test]
+    fn a_noncharacter_cannot_hide_markdown() {
+        let options = ConvertOptions {
+            escape_text: true,
+            ..ConvertOptions::default()
+        };
+        let result = convert("<p>1\u{FDD0}. x</p><pre>a\u{FDD0}b\u{FDD0}</pre>", &options);
+        assert_eq!(result.content, "1\\. x\n\n```\na\u{FDD0}b\u{FDD0}\n```");
+    }
+
+    #[test]
     fn a_language_cannot_break_its_fence() {
         let html = "<pre><code class=\"language-a`b\"># code</code></pre>";
         let result = convert(html, &ConvertOptions::default());

@@ -42,7 +42,7 @@ pub(super) fn escape_text(text: &str, line_start: LineStart, in_link: bool) -> S
         }
         let rest = &text[i..];
         // Links cannot be nested, and nothing in link text becomes a link by itself.
-        if !in_link && !previous.is_some_and(|ch: char| ch.is_ascii_alphanumeric()) {
+        if !in_link && !previous.is_some_and(|ch: char| ch.is_ascii_alphabetic()) {
             let url = bare_url(rest);
             if !url.is_empty() {
                 push_url(&mut out, url);
@@ -83,7 +83,7 @@ fn push_url(out: &mut String, url: &str) {
         ""
     };
     // `<url>` has no escapes, so an `&copy;` in it would become a character.
-    if !scheme.is_empty() || destination.contains('\\') {
+    if !scheme.is_empty() || destination.contains("&amp;") {
         out.push('[');
         out.push_str(&escape_text(url, LineStart::Other, true));
         out.push_str(&format!("]({scheme}{destination})"));
@@ -107,7 +107,7 @@ pub(super) fn link_destination(url: &str) -> String {
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
             '&' if after_entity_name(&url[i..]).is_some_and(|rest| rest.starts_with(';')) => {
-                out.push_str("\\&")
+                out.push_str("&amp;")
             }
             '(' if encode_parens => out.push_str("%28"),
             ')' if encode_parens => out.push_str("%29"),
@@ -245,7 +245,7 @@ mod tests {
             ("/a_(b)", "/a_(b)"),
             ("/a)(b", "/a%29%28b"),
             ("/?a=1&b=2&c", "/?a=1&b=2&c"),
-            ("/?a=&co\npy;y", r"/?a=\&copy;y"),
+            ("/?a=&co\npy;y", "/?a=&amp;copy;y"),
         ] {
             assert_eq!(link_destination(url), expected, "{url}");
         }
@@ -256,7 +256,7 @@ mod tests {
         for (text, expected) in [
             (
                 "https://e.com/_a_*b?c=1&copy;=2",
-                r"[https://e.com/\_a\_\*b?c=1\&copy;=2](https://e.com/_a_*b?c=1\&copy;=2)",
+                r"[https://e.com/\_a\_\*b?c=1\&copy;=2](https://e.com/_a_*b?c=1&amp;copy;=2)",
             ),
             ("(see HTTP://e.com/_x_).", r"(see <HTTP://e.com/_x>\_)."),
             ("https://e.com/a_(b)) c", "<https://e.com/a_(b)>) c"),
@@ -266,6 +266,7 @@ mod tests {
                 r"[www.e.com/\_x](http://www.e.com/_x), y",
             ),
             ("www.e.com/(x", "[www.e.com/(x](http://www.e.com/%28x)"),
+            ("5http://e.com/_x_ y", r"5<http://e.com/_x>\_ y"),
             // Not URLs
             (
                 "awww.e_ http://_ www. http",
