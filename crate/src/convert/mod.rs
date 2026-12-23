@@ -180,6 +180,54 @@ mod tests {
     }
 
     #[test]
+    fn code_blocks_keep_their_whitespace() {
+        let pre = "<pre>a  \n\n\nb</pre>";
+        for (html, expected) in [
+            (pre.to_string(), "```\na  \n\n\nb\n```"),
+            (
+                format!("<ul><li>{pre}</li></ul>"),
+                "* ```\n  a  \n  \n  \n  b\n  ```",
+            ),
+            (
+                format!("<blockquote>{pre}</blockquote>"),
+                "> ```\n> a  \n> \n> \n> b\n> ```",
+            ),
+        ] {
+            assert_eq!(
+                convert(&html, &ConvertOptions::default()).content,
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_language_cannot_break_its_fence() {
+        let html = "<pre><code class=\"language-a`b\"># code</code></pre>";
+        let result = convert(html, &ConvertOptions::default());
+        assert_eq!(result.content, "```\n# code\n```");
+    }
+
+    #[test]
+    fn alt_text_keeps_its_brackets_and_backslashes() {
+        let result = convert(r#"<img src="/x" alt="\[">"#, &ConvertOptions::default());
+        assert_eq!(result.content, r"![\\\[](/x)");
+    }
+
+    #[test]
+    fn one_wide_row_does_not_pad_a_long_table() {
+        let html = format!(
+            "<table>{}<tr>{}</tr></table>",
+            "<tr><td>a</td></tr>".repeat(2000),
+            "<td>b</td>".repeat(2000)
+        );
+        let result = convert(&html, &ConvertOptions::default());
+        assert!(result.content.len() < html.len());
+        assert!(result.content.starts_with("a\n\na"));
+        assert!(result.content.ends_with("b\n\nb"));
+    }
+
+    #[test]
     fn convert_strips_scripts() {
         let html = "<html><body><script>evil();</script><p>Content</p></body></html>";
         let result = convert(html, &ConvertOptions::default());

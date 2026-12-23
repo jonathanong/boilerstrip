@@ -21,8 +21,12 @@ fn write_markdown(root: ElementRef<'_>, escape_text: bool) -> String {
         ..State::default()
     };
     emit_children(root, &mut state);
-    finalize(state.buf)
+    finalize(state.buf).replace(KEEP_LINE, "")
 }
+
+/// Ends each line of a code block until the document is complete, so that [`finalize`] keeps the
+/// line's trailing spaces, or a blank line. A Unicode noncharacter, which no page has a use for.
+const KEEP_LINE: char = '\u{FDD0}';
 
 fn finalize(buf: String) -> String {
     let mut out = String::with_capacity(buf.len());
@@ -464,7 +468,10 @@ fn emit_img(el: ElementRef<'_>, state: &mut State) {
         let alt = if state.escape_text {
             escape_text(alt.trim(), LineStart::Other, true)
         } else {
-            alt.trim().replace('[', "\\[").replace(']', "\\]")
+            alt.trim()
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
         };
         state.push_str(&format!("![{alt}]({src})"));
     }
@@ -530,6 +537,8 @@ fn extract_language<'a>(el: ElementRef<'a>) -> Option<&'a str> {
             cls.split_whitespace()
                 .find(|c| c.starts_with("language-"))
                 .map(|c| c.trim_start_matches("language-"))
+                // A fence with a backtick in its language is not a fence.
+                .filter(|language| !language.contains('`'))
         })
 }
 
@@ -555,11 +564,14 @@ fn emit_pre(el: ElementRef<'_>, state: &mut State) {
         ..state.nested()
     };
     emit_children(el, &mut inner);
-    let content = inner.buf;
+    let mut content = inner.buf;
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    let content = content.replace('\n', &format!("{KEEP_LINE}\n"));
     let fence = "`".repeat((count_max_consecutive_backticks(&content) + 1).max(3));
     let language = extract_language(el).unwrap_or("");
-    let end = if content.ends_with('\n') { "" } else { "\n" };
-    state.push_str(&format!("{fence}{language}\n{content}{end}{fence}"));
+    state.push_str(&format!("{fence}{language}\n{content}{fence}"));
     state.ensure_newlines(2);
 }
 
@@ -611,6 +623,7 @@ fn push_lines(state: &mut State, content: &str, first: &str, rest: &str) {
 }
 
 /// Whether a table only positions content: it holds another table, or never has two columns.
+/// A table that would be mostly padding counts too: one wide row makes every row that wide.
 fn is_layout_table(el: ElementRef<'_>) -> bool {
     let columns = |row: ElementRef<'_>| {
         row.children()
@@ -618,8 +631,17 @@ fn is_layout_table(el: ElementRef<'_>) -> bool {
             .filter(|cell| matches!(cell.value().name(), "td" | "th"))
             .count()
     };
-    descendant_elements(el).any(|child| child.value().name() == "table")
-        || !descendant_elements(el).any(|child| child.value().name() == "tr" && columns(child) > 1)
+    if descendant_elements(el).any(|child| child.value().name() == "table") {
+        return true;
+    }
+    let (mut rows, mut cells, mut widest) = (0, 0, 0);
+    for row in descendant_elements(el).filter(|child| child.value().name() == "tr") {
+        let columns = columns(row);
+        rows += 1;
+        cells += columns;
+        widest = widest.max(columns);
+    }
+    widest < 2 || rows * widest > 1000 + 4 * cells
 }
 
 fn emit_table(el: ElementRef<'_>, state: &mut State) {

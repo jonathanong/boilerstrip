@@ -76,12 +76,17 @@ pub(super) fn escape_text(text: &str, line_start: LineStart, in_link: bool) -> S
 /// Writes a URL as an explicit link. Renderers find bare URLs by different rules, and a backslash
 /// or an emphasis marker next to one could become part of it.
 fn push_url(out: &mut String, url: &str) {
-    if url.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+    let destination = link_destination(url);
+    let scheme = if url.as_bytes()[..4].eq_ignore_ascii_case(b"www.") {
+        "http://"
+    } else {
+        ""
+    };
+    // `<url>` has no escapes, so an `&copy;` in it would become a character.
+    if !scheme.is_empty() || destination.contains('\\') {
         out.push('[');
         out.push_str(&escape_text(url, LineStart::Other, true));
-        out.push_str("](http://");
-        out.push_str(&link_destination(url));
-        out.push(')');
+        out.push_str(&format!("]({scheme}{destination})"));
     } else {
         out.push('<');
         out.push_str(url);
@@ -90,17 +95,20 @@ fn push_url(out: &mut String, url: &str) {
 }
 
 /// A URL that cannot end the link early: no spaces or angle brackets, and balanced parentheses.
+/// An `&copy;` in it stays as it is instead of becoming a character.
 pub(super) fn link_destination(url: &str) -> String {
-    let url = url.trim();
-    let encode_parens = !has_balanced_parens(url);
+    let url = url.trim().replace(['\n', '\r', '\t'], "");
+    let encode_parens = !has_balanced_parens(&url);
     let mut out = String::with_capacity(url.len());
-    for ch in url.chars() {
+    for (i, ch) in url.char_indices() {
         match ch {
-            '\n' | '\r' | '\t' => {}
             ' ' => out.push_str("%20"),
             '<' => out.push_str("%3C"),
             '>' => out.push_str("%3E"),
             '\\' => out.push_str("%5C"),
+            '&' if after_entity_name(&url[i..]).is_some_and(|rest| rest.starts_with(';')) => {
+                out.push_str("\\&")
+            }
             '(' if encode_parens => out.push_str("%28"),
             ')' if encode_parens => out.push_str("%29"),
             _ => out.push(ch),
@@ -188,6 +196,13 @@ fn bare_url(text: &str) -> &str {
 
 /// Whether `text`, which starts with `&`, starts with something like `&amp;` or `&#38;`.
 fn is_entity(text: &str) -> bool {
+    // Text can also stop here and go on in the next element.
+    text.len() == 1
+        || after_entity_name(text).is_some_and(|rest| rest.is_empty() || rest.starts_with(';'))
+}
+
+/// What follows the name of a possible character reference, if there is a name.
+fn after_entity_name(text: &str) -> Option<&str> {
     const LONGEST_NAME: usize = 32;
     let name = &text[1..];
     let len = name
@@ -195,8 +210,7 @@ fn is_entity(text: &str) -> bool {
         .take(LONGEST_NAME)
         .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'#')
         .count();
-    // Text can also stop here and go on in the next element.
-    len == name.len() || (len > 0 && name.as_bytes()[len] == b';')
+    (len > 0).then(|| &name[len..])
 }
 
 #[cfg(test)]
@@ -230,6 +244,8 @@ mod tests {
             (" /a b\n<c>\\d ", "/a%20b%3Cc%3E%5Cd"),
             ("/a_(b)", "/a_(b)"),
             ("/a)(b", "/a%29%28b"),
+            ("/?a=1&b=2&c", "/?a=1&b=2&c"),
+            ("/?a=&co\npy;y", r"/?a=\&copy;y"),
         ] {
             assert_eq!(link_destination(url), expected, "{url}");
         }
@@ -240,7 +256,7 @@ mod tests {
         for (text, expected) in [
             (
                 "https://e.com/_a_*b?c=1&copy;=2",
-                "<https://e.com/_a_*b?c=1&copy;=2>",
+                r"[https://e.com/\_a\_\*b?c=1\&copy;=2](https://e.com/_a_*b?c=1\&copy;=2)",
             ),
             ("(see HTTP://e.com/_x_).", r"(see <HTTP://e.com/_x>\_)."),
             ("https://e.com/a_(b)) c", "<https://e.com/a_(b)>) c"),
