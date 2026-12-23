@@ -149,6 +149,20 @@ mod tests {
     }
 
     #[test]
+    fn convert_escapes_text_only_when_asked() {
+        for (escape_text, expected) in [(false, "5 * 3 * 2"), (true, r"5 \* 3 \* 2")] {
+            let options = ConvertOptions {
+                escape_text,
+                ..Default::default()
+            };
+            assert_eq!(
+                convert("<p>5 * 3 * 2</p>", &options).content.trim(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn convert_strips_scripts() {
         let html = "<html><body><script>evil();</script><p>Content</p></body></html>";
         let result = convert(html, &ConvertOptions::default());

@@ -225,6 +225,17 @@ mod tests {
     }
 
     #[test]
+    fn a_destination_cannot_end_its_link() {
+        for (url, expected) in [
+            (" /a b\n<c>\\d ", "/a%20b%3Cc%3E%5Cd"),
+            ("/a_(b)", "/a_(b)"),
+            ("/a)(b", "/a%29%28b"),
+        ] {
+            assert_eq!(link_destination(url), expected, "{url}");
+        }
+    }
+
+    #[test]
     fn urls_become_explicit_links() {
         for (text, expected) in [
             (

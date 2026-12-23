@@ -658,9 +658,11 @@ fn emit_td(el: ElementRef<'_>, state: &mut State) {
         return;
     }
     let cell = one_line(el, state).trim().replace('|', "\\|");
-    if let Some(table) = state.table_state.as_mut() {
-        table.current_row.push(cell);
-    }
+    state
+        .table_state
+        .get_or_insert_default()
+        .current_row
+        .push(cell);
 }
 
 /// The first row is the header, which GFM requires. Short rows are padded.
