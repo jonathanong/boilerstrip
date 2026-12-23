@@ -119,6 +119,12 @@ describe('convert', () => {
     expect(result.content).toContain('Real content')
   })
 
+  it('escapes text that looks like Markdown only when asked', async () => {
+    const html = buf('<p>5 * 3 &lt;b&gt; <b>bold</b></p>')
+    expect((await convert(html)).content).toBe('5 * 3 <b> **bold**')
+    expect((await convert(html, { escapeText: true })).content).toBe('5 \\* 3 \\<b> **bold**')
+  })
+
   it('returns metadata fields', async () => {
     const html = buf(`<html lang="en">
       <head>

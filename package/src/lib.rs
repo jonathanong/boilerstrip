@@ -79,6 +79,9 @@ pub struct ConvertOptions {
     pub link_rel_tokens_to_remove: Option<Vec<String>>,
     /// When `true`, use text-density scoring to locate the main content element.
     pub use_text_density_filter: Option<bool>,
+    /// When `true`, text that looks like Markdown or HTML is escaped, so that a renderer shows it
+    /// as it was on the page.
+    pub escape_text: Option<bool>,
 }
 
 impl From<ConvertOptions> for RustConvertOptions {
@@ -91,6 +94,7 @@ impl From<ConvertOptions> for RustConvertOptions {
             link_hrefs_to_remove: o.link_hrefs_to_remove.unwrap_or_default(),
             link_rel_tokens_to_remove: o.link_rel_tokens_to_remove.unwrap_or_default(),
             use_text_density_filter: o.use_text_density_filter.unwrap_or(false),
+            escape_text: o.escape_text.unwrap_or(false),
         }
     }
 }

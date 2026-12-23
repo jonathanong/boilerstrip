@@ -20,6 +20,9 @@ pub struct ConvertOptions {
     /// When `true`, use text-density scoring to locate the main content element
     /// instead of CSS selectors or semantic elements.
     pub use_text_density_filter: bool,
+    /// When `true`, text that looks like Markdown or HTML is escaped, so that a renderer shows it
+    /// as it was on the page. Use it when the Markdown will be rendered.
+    pub escape_text: bool,
 }
 
 /// The result of converting a single HTML page.

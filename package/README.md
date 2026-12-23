@@ -87,6 +87,7 @@ interface ConvertOptions {
   linkHrefsToRemove?: string[]         // remove <a> by href prefix (e.g. "javascript:")
   linkRelTokensToRemove?: string[]     // exclude <link rel="..."> from link map
   useTextDensityFilter?: boolean       // use text-density scoring to find main content
+  escapeText?: boolean                 // escape text that looks like Markdown, for output you render
 }
 ```
 

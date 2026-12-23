@@ -1,15 +1,26 @@
 use ego_tree::NodeRef;
 use scraper::{ElementRef, Node};
 
+use super::escape::{escape_text, link_destination, LineStart};
+
 /// Convert the content of a scraper element tree directly into Markdown
 /// without any additional HTML parse step.
 pub fn element_to_markdown(root: ElementRef<'_>) -> String {
-    let mut state = State::default();
-    // Use the underlying NodeRef children to get both element and text nodes.
-    let node_ref: NodeRef<'_, Node> = *root;
-    for child in node_ref.children() {
-        emit_node(child, &mut state);
-    }
+    write_markdown(root, false)
+}
+
+/// Like [`element_to_markdown`], but text that looks like Markdown or HTML is escaped,
+/// so a renderer shows it as it was on the page.
+pub fn element_to_escaped_markdown(root: ElementRef<'_>) -> String {
+    write_markdown(root, true)
+}
+
+fn write_markdown(root: ElementRef<'_>, escape_text: bool) -> String {
+    let mut state = State {
+        escape_text,
+        ..State::default()
+    };
+    emit_children(root, &mut state);
     finalize(state.buf)
 }
 
@@ -45,6 +56,16 @@ struct State {
     buf: String,
     pending_nl: usize,
     in_pre: bool,
+    /// Everything has to stay on one line: a heading, link text, or a table cell.
+    one_line: bool,
+    in_list_item: bool,
+    in_strong: bool,
+    in_em: bool,
+    in_del: bool,
+    in_link: bool,
+    escape_text: bool,
+    /// The emphasis or code marker that the buffer ends with.
+    closed_marker: Option<&'static str>,
     list_stack: Vec<ListKind>,
     table_state: Option<TableState>,
     depth: usize,
@@ -55,19 +76,29 @@ enum ListKind {
     Ordered(usize),
 }
 
+#[derive(Default)]
 struct TableState {
-    headers: Vec<String>,
     rows: Vec<Vec<String>>,
     current_row: Vec<String>,
-    current_cell: String,
-    in_head: bool,
 }
 
 impl State {
-    fn ensure_newlines(&mut self, n: usize) {
-        if self.pending_nl < n {
-            self.pending_nl = n;
+    /// A separate buffer for part of the document. Emphasis carries over, so it is not repeated.
+    fn nested(&self) -> State {
+        State {
+            in_strong: self.in_strong,
+            in_em: self.in_em,
+            in_del: self.in_del,
+            in_link: self.in_link,
+            escape_text: self.escape_text,
+            depth: self.depth,
+            ..State::default()
         }
+    }
+
+    fn ensure_newlines(&mut self, n: usize) {
+        self.closed_marker = None;
+        self.pending_nl = self.pending_nl.max(n);
     }
 
     fn flush_pending(&mut self) {
@@ -84,24 +115,32 @@ impl State {
             return;
         }
         self.flush_pending();
+        self.closed_marker = None;
         self.buf.push_str(s);
     }
 
-    fn list_depth(&self) -> usize {
-        self.list_stack.len()
+    /// Adds a space between two pieces of inline content, unless there already is one.
+    fn push_space(&mut self) {
+        if self.pending_nl == 0 && !self.buf.is_empty() && !self.buf.ends_with([' ', '\n']) {
+            self.buf.push(' ');
+        }
     }
 
-    fn list_prefix(&mut self) -> String {
-        let depth = self.list_stack.len();
-        let indent = "  ".repeat(depth.saturating_sub(1));
+    fn list_marker(&mut self) -> String {
         match self.list_stack.last_mut() {
             Some(ListKind::Ordered(n)) => {
                 *n += 1;
-                format!("{indent}{}. ", *n - 1)
+                format!("{}. ", *n - 1)
             }
-            Some(ListKind::Unordered) => format!("{indent}* "),
+            Some(ListKind::Unordered) => "* ".to_string(),
             None => String::new(),
         }
+    }
+}
+
+fn emit_children(el: ElementRef<'_>, state: &mut State) {
+    for child in (*el).children() {
+        emit_node(child, state);
     }
 }
 
@@ -110,7 +149,6 @@ fn emit_node(node: NodeRef<'_, Node>, state: &mut State) {
         Node::Text(text) => {
             let s = text.as_ref();
             if state.in_pre {
-                // pre content is always processed in a scratch State with table_state=None
                 state.buf.push_str(s);
                 return;
             }
@@ -120,8 +158,22 @@ fn emit_node(node: NodeRef<'_, Node>, state: &mut State) {
             if normalized.trim().is_empty() && state.pending_nl > 0 {
                 return;
             }
-            if let Some(ts) = state.table_state.as_mut() {
-                ts.current_cell.push_str(&normalized);
+            // A marker after punctuation closes only when no letter or digit follows it.
+            if state.closed_marker.is_some_and(|marker| marker != "`")
+                && ends_with_punctuation(state.buf.trim_end_matches(['*', '~']))
+                && normalized.starts_with(char::is_alphanumeric)
+            {
+                state.push_space();
+            }
+            if state.escape_text {
+                let line_start = if state.one_line {
+                    LineStart::Other
+                } else if state.pending_nl > 0 {
+                    LineStart::Empty
+                } else {
+                    LineStart::of(&state.buf)
+                };
+                state.push_str(&escape_text(&normalized, line_start, state.in_link));
             } else {
                 state.push_str(&normalized);
             }
@@ -164,70 +216,128 @@ fn emit_element(el: ElementRef<'_>, state: &mut State) {
 
     let name = el.value().name();
 
-    let handled = try_emit_metadata(name)
-        || try_emit_block(name, el, state)
-        || try_emit_inline(name, el, state)
-        || try_emit_list(name, el, state)
-        || try_emit_table_element(name, el, state);
-
-    if !handled {
-        emit_fallback(el, state);
+    if is_metadata(name) {
+        // Not content.
+    } else if state.in_pre {
+        emit_in_pre(name, el, state);
+    } else if state.one_line && is_block(name) {
+        state.push_space();
+        emit_children(el, state);
+        state.push_space();
+    } else if !(emit_block(name, el, state)
+        || emit_inline(name, el, state)
+        || emit_table_part(name, el, state))
+    {
+        emit_children(el, state);
     }
 
     state.depth -= 1;
 }
 
-fn try_emit_metadata(name: &str) -> bool {
+fn is_metadata(name: &str) -> bool {
     matches!(name, "script" | "style" | "head" | "noscript" | "template")
 }
 
-fn try_emit_block(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
+fn is_container(name: &str) -> bool {
+    matches!(
+        name,
+        "div"
+            | "section"
+            | "article"
+            | "main"
+            | "aside"
+            | "header"
+            | "footer"
+            | "nav"
+            | "figure"
+            | "figcaption"
+            | "details"
+            | "summary"
+            | "body"
+            | "html"
+            | "p"
+            | "caption"
+    )
+}
+
+/// Elements that start on a line of their own.
+fn is_block(name: &str) -> bool {
+    is_container(name)
+        || matches!(
+            name,
+            "br" | "hr"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "pre"
+                | "blockquote"
+                | "ul"
+                | "ol"
+                | "li"
+                | "table"
+                | "tr"
+                | "td"
+                | "th"
+        )
+}
+
+fn descendant_elements(el: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
+    el.descendants().skip(1).filter_map(ElementRef::wrap)
+}
+
+fn has_block_descendant(el: ElementRef<'_>) -> bool {
+    descendant_elements(el).any(|child| {
+        let name = child.value().name();
+        name != "br" && is_block(name)
+    })
+}
+
+fn emit_block(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
     match name {
-        "br" => emit_br(state),
-        "hr" => emit_hr(state),
+        "br" => state.push_str("  \n"),
+        "hr" => {
+            state.ensure_newlines(2);
+            state.push_str("---");
+            state.ensure_newlines(2);
+        }
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => emit_heading(name, el, state),
-        "p" => emit_p(el, state),
         "pre" => emit_pre(el, state),
         "blockquote" => emit_blockquote(el, state),
-        "div" | "section" | "article" | "main" | "aside" | "header" | "footer" | "nav"
-        | "figure" | "figcaption" | "details" | "summary" | "body" | "html" => {
-            emit_block_container(el, state)
+        "ul" => emit_list(el, state, ListKind::Unordered),
+        "ol" => {
+            let start = el
+                .value()
+                .attr("start")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            emit_list(el, state, ListKind::Ordered(start));
         }
+        "li" => emit_li(el, state),
+        name if is_container(name) => emit_container(el, state),
         _ => return false,
     }
     true
 }
 
-fn try_emit_inline(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
+fn emit_inline(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
     match name {
         "img" => emit_img(el, state),
         "code" => emit_code(el, state),
-        "strong" | "b" => emit_strong(el, state),
-        "em" | "i" => emit_em(el, state),
-        "del" | "s" | "strike" => emit_del(el, state),
+        "strong" | "b" => emit_emphasis(el, state, "**", |s| &mut s.in_strong),
+        "em" | "i" => emit_emphasis(el, state, "*", |s| &mut s.in_em),
+        "del" | "s" | "strike" => emit_emphasis(el, state, "~~", |s| &mut s.in_del),
         "a" => emit_a(el, state),
-        "span" | "abbr" | "cite" | "kbd" | "mark" | "q" | "small" | "sub" | "sup" | "time"
-        | "var" | "wbr" | "bdi" | "bdo" | "u" | "ins" | "label" => emit_inline_container(el, state),
         _ => return false,
     }
     true
 }
 
-fn try_emit_list(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
-    match name {
-        "ul" => emit_ul(el, state),
-        "ol" => emit_ol(el, state),
-        "li" => emit_li(el, state),
-        _ => return false,
-    }
-    true
-}
-
-fn try_emit_table_element(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
+fn emit_table_part(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
     match name {
         "table" => emit_table(el, state),
-        "thead" => emit_thead(el, state),
-        "tbody" | "tfoot" => emit_tbody(el, state),
         "tr" => emit_tr(el, state),
         "th" | "td" => emit_td(el, state),
         _ => return false,
@@ -235,31 +345,148 @@ fn try_emit_table_element(name: &str, el: ElementRef<'_>, state: &mut State) -> 
     true
 }
 
-fn emit_br(state: &mut State) {
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.current_cell.push(' ');
-    } else {
-        state.push_str("  \n");
+/// Text inside `<pre>` is copied as it is. Only the line breaks that elements make are added.
+fn emit_in_pre(name: &str, el: ElementRef<'_>, state: &mut State) {
+    if name == "br" {
+        state.buf.push('\n');
+        return;
+    }
+    let block = is_block(name);
+    if block && !state.buf.is_empty() && !state.buf.ends_with('\n') {
+        state.buf.push('\n');
+    }
+    emit_children(el, state);
+    if block && !state.buf.ends_with('\n') {
+        state.buf.push('\n');
     }
 }
 
-fn emit_hr(state: &mut State) {
-    state.ensure_newlines(2);
-    state.push_str("---");
-    state.ensure_newlines(2);
+/// The content of an element as one line of Markdown.
+fn one_line(el: ElementRef<'_>, state: &State) -> String {
+    let mut inner = State {
+        one_line: true,
+        ..state.nested()
+    };
+    emit_children(el, &mut inner);
+    normalize_inline_text(&inner.buf)
+}
+
+/// Adds inline Markdown, and moves the spaces at its edges outside of it: `** a**` is not bold.
+fn push_wrapped(state: &mut State, text: &str, wrap: impl FnOnce(&str) -> String) {
+    let trimmed = text.trim();
+    if text.starts_with(char::is_whitespace) {
+        state.push_space();
+    }
+    if !trimmed.is_empty() {
+        state.push_str(&wrap(trimmed));
+        if text.ends_with(char::is_whitespace) {
+            state.push_space();
+        }
+    }
+}
+
+fn emit_emphasis(
+    el: ElementRef<'_>,
+    state: &mut State,
+    marker: &'static str,
+    flag: fn(&mut State) -> &mut bool,
+) {
+    // Markers cannot span blocks, and repeating them in nested elements would show them as text.
+    if *flag(state) || (!state.one_line && has_block_descendant(el)) {
+        emit_children(el, state);
+        return;
+    }
+    let mut inner = State {
+        one_line: state.one_line,
+        ..state.nested()
+    };
+    *flag(&mut inner) = true;
+    emit_children(el, &mut inner);
+    let text = inner.buf.trim();
+    if text.is_empty() {
+        push_wrapped(state, &inner.buf, str::to_string);
+        return;
+    }
+    if inner.buf.starts_with(char::is_whitespace) {
+        state.push_space();
+    }
+    let continues = state.closed_marker == Some(marker)
+        && !text.starts_with(['*', '~'])
+        && !state.buf.trim_end_matches(['*', '~']).ends_with(' ');
+    if continues {
+        // `**a****b**` is not bold, so the earlier marker closes here instead.
+        state.buf.truncate(state.buf.len() - marker.len());
+        state.buf.push_str(text);
+        state.buf.push_str(marker);
+    } else {
+        // Markers of different kinds would run together. One between a letter and punctuation does
+        // not open, and one between punctuation could close the emphasis around it.
+        let nested = state.in_strong || state.in_em;
+        if state.closed_marker.is_some()
+            || (text.starts_with(|ch: char| !ch.is_alphanumeric())
+                && state
+                    .buf
+                    .ends_with(|ch: char| nested || ch.is_alphanumeric()))
+        {
+            state.push_space();
+        }
+        state.push_str(&format!("{marker}{text}{marker}"));
+    }
+    state.closed_marker = Some(marker);
+    if inner.buf.ends_with(char::is_whitespace) {
+        state.push_space();
+        state.closed_marker = None;
+    }
+}
+
+fn ends_with_punctuation(text: &str) -> bool {
+    text.chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_alphanumeric())
+}
+
+fn emit_a(el: ElementRef<'_>, state: &mut State) {
+    let href = el.value().attr("href").filter(|_| !state.in_link);
+    let was_in_link = state.in_link;
+    state.in_link |= href.is_some();
+    let text = one_line(el, state);
+    state.in_link = was_in_link;
+    push_wrapped(state, &text, |text| match href {
+        Some(href) => format!("[{text}]({})", link_destination(href)),
+        None => text.to_string(),
+    });
 }
 
 fn emit_img(el: ElementRef<'_>, state: &mut State) {
-    let alt = el.value().attr("alt").unwrap_or("");
-    let src = el.value().attr("src").unwrap_or("");
+    let alt = normalize_inline_text(el.value().attr("alt").unwrap_or(""));
+    let src = link_destination(el.value().attr("src").unwrap_or(""));
     if !src.is_empty() {
-        let img_md = format!("![{alt}]({src})");
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&img_md);
+        let alt = if state.escape_text {
+            escape_text(alt.trim(), LineStart::Other, true)
         } else {
-            state.push_str(&img_md);
-        }
+            alt.trim().replace('[', "\\[").replace(']', "\\]")
+        };
+        state.push_str(&format!("![{alt}]({src})"));
     }
+}
+
+fn emit_code(el: ElementRef<'_>, state: &mut State) {
+    let text = collect_inline_text(&el);
+    if text.trim().is_empty() {
+        state.push_str(&text);
+        return;
+    }
+    let fence = "`".repeat(count_max_consecutive_backticks(&text) + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    if state.closed_marker == Some("`") {
+        state.push_space();
+    }
+    state.push_str(&format!("{fence}{pad}{text}{pad}{fence}"));
+    state.closed_marker = Some("`");
 }
 
 fn emit_heading(name: &str, el: ElementRef<'_>, state: &mut State) {
@@ -271,21 +498,22 @@ fn emit_heading(name: &str, el: ElementRef<'_>, state: &mut State) {
         "h5" => 5,
         _ => 6,
     };
-    let prefix = "#".repeat(level);
-    state.ensure_newlines(2);
-    state.push_str(&prefix);
-    state.push_str(" ");
-    for child in (*el).children() {
-        emit_node(child, state);
+    let text = one_line(el, state);
+    let mut text = text.trim().to_string();
+    // A heading may end with its marker, so `C #` would lose the `#`.
+    if state.escape_text && text.trim_end_matches('#').ends_with(' ') && text.ends_with('#') {
+        text.insert(text.len() - 1, '\\');
     }
     state.ensure_newlines(2);
+    if !text.is_empty() {
+        state.push_str(&format!("{} {text}", "#".repeat(level)));
+        state.ensure_newlines(2);
+    }
 }
 
-fn emit_p(el: ElementRef<'_>, state: &mut State) {
+fn emit_container(el: ElementRef<'_>, state: &mut State) {
     state.ensure_newlines(2);
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
+    emit_children(el, state);
     state.ensure_newlines(2);
 }
 
@@ -302,334 +530,156 @@ fn extract_language<'a>(el: ElementRef<'a>) -> Option<&'a str> {
 }
 
 fn count_max_consecutive_backticks(content: &str) -> usize {
-    let mut max_run = 0usize;
-    let mut cur_run = 0usize;
-    for byte in content.bytes() {
-        if byte == b'\x60' {
-            cur_run += 1;
-            if cur_run > max_run {
-                max_run = cur_run;
-            }
+    let mut max = 0usize;
+    let mut current = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current += 1;
+            max = max.max(current);
         } else {
-            cur_run = 0;
+            current = 0;
         }
     }
-    max_run
+    max
 }
 
 fn emit_pre(el: ElementRef<'_>, state: &mut State) {
     state.ensure_newlines(2);
-    // Check if direct child is <code> for fenced blocks
-    let lang = extract_language(el);
-    let lang_str = lang.unwrap_or("");
-    // Collect the pre content into a scratch buffer first so we can
-    // determine the required fence length (must exceed any backtick run).
-    let mut scratch = State {
+    // Collect the content first: the fence must be longer than any backtick run in it.
+    let mut inner = State {
         in_pre: true,
-        depth: state.depth,
-        ..Default::default()
+        ..state.nested()
     };
-    for child in (*el).children() {
-        emit_node(child, &mut scratch);
-    }
-    let content = scratch.buf;
-    // Count the longest consecutive backtick run in the content.
-    let max_backtick_run = count_max_consecutive_backticks(&content);
-    let fence_len = (max_backtick_run + 1).max(3);
-    let fence: String = "`".repeat(fence_len);
-    state.push_str(&fence);
-    state.push_str(lang_str);
-    state.buf.push('\n');
-    state.pending_nl = 0;
-    state.buf.push_str(&content);
-    if !state.buf.ends_with('\n') {
-        state.buf.push('\n');
-    }
-    state.buf.push_str(&fence);
+    emit_children(el, &mut inner);
+    let content = inner.buf;
+    let fence = "`".repeat((count_max_consecutive_backticks(&content) + 1).max(3));
+    let language = extract_language(el).unwrap_or("");
+    let end = if content.ends_with('\n') { "" } else { "\n" };
+    state.push_str(&format!("{fence}{language}\n{content}{end}{fence}"));
     state.ensure_newlines(2);
 }
 
-fn emit_code(el: ElementRef<'_>, state: &mut State) {
-    if state.in_pre {
-        // Inside a pre block — emit raw, no backtick wrapping
-        for child in (*el).children() {
-            emit_node(child, state);
-        }
-    } else {
-        let text = collect_inline_text(&el);
-        let tick = if text.contains('`') { "``" } else { "`" };
-        let code_md = format!("{tick}{text}{tick}");
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&code_md);
-        } else {
-            state.push_str(&code_md);
-        }
-    }
-}
-
-fn emit_strong(el: ElementRef<'_>, state: &mut State) {
-    let text = collect_inline_text(&el);
-    if !text.trim().is_empty() {
-        let bold = format!("**{text}**");
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&bold);
-        } else {
-            state.push_str(&bold);
-        }
-    }
-}
-
-fn emit_em(el: ElementRef<'_>, state: &mut State) {
-    let text = collect_inline_text(&el);
-    if !text.trim().is_empty() {
-        let italic = format!("*{text}*");
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&italic);
-        } else {
-            state.push_str(&italic);
-        }
-    }
-}
-
-fn emit_del(el: ElementRef<'_>, state: &mut State) {
-    let text = collect_inline_text(&el);
-    if !text.trim().is_empty() {
-        let del = format!("~~{text}~~");
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&del);
-        } else {
-            state.push_str(&del);
-        }
-    }
-}
-
-fn emit_a(el: ElementRef<'_>, state: &mut State) {
-    let href = el.value().attr("href").map(str::to_owned);
-    let mut inner = State {
-        depth: state.depth,
-        ..Default::default()
-    };
-    for child in (*el).children() {
-        emit_node(child, &mut inner);
-    }
-    let text = finalize(inner.buf);
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        let link_md = if let Some(ref href) = href {
-            format!("[{trimmed}]({href})")
-        } else {
-            trimmed.to_string()
-        };
-        if let Some(ts) = state.table_state.as_mut() {
-            ts.current_cell.push_str(&link_md);
-        } else {
-            state.push_str(&link_md);
-        }
-    }
-}
-
-fn emit_ul(el: ElementRef<'_>, state: &mut State) {
-    if state.list_depth() == 0 {
-        state.ensure_newlines(2);
-    }
-    state.list_stack.push(ListKind::Unordered);
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
+fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
+    // Only a list that starts at 1 may follow the item's text without a blank line.
+    let tight = state.in_list_item && !matches!(kind, ListKind::Ordered(start) if start != 1);
+    state.ensure_newlines(if tight { 1 } else { 2 });
+    state.list_stack.push(kind);
+    emit_children(el, state);
     state.list_stack.pop();
-    if state.list_depth() == 0 {
-        state.ensure_newlines(2);
-    }
-}
-
-fn emit_ol(el: ElementRef<'_>, state: &mut State) {
-    if state.list_depth() == 0 {
-        state.ensure_newlines(2);
-    }
-    let start = el
-        .value()
-        .attr("start")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
-    state.list_stack.push(ListKind::Ordered(start));
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-    state.list_stack.pop();
-    if state.list_depth() == 0 {
-        state.ensure_newlines(2);
-    }
+    state.ensure_newlines(2);
 }
 
 fn emit_li(el: ElementRef<'_>, state: &mut State) {
-    if state.in_pre {
-        for child in (*el).children() {
-            emit_node(child, state);
-        }
-    } else {
-        state.ensure_newlines(1);
-        let prefix = state.list_prefix();
-        state.push_str(&prefix);
-        // Collect li content, handling nested lists
-        for child in (*el).children() {
-            if let Some(child_el) = ElementRef::wrap(child) {
-                if matches!(child_el.value().name(), "ul" | "ol") {
-                    // Nested list — emit on its own line
-                    state.ensure_newlines(1);
-                }
-                emit_element(child_el, state);
-            } else {
-                emit_node(child, state);
-            }
-        }
-    }
+    let mut inner = State {
+        in_list_item: true,
+        ..state.nested()
+    };
+    emit_children(el, &mut inner);
+    let content = finalize(inner.buf);
+    let marker = state.list_marker();
+    state.ensure_newlines(1);
+    // Later lines line up with the item's text. Otherwise they would end the list.
+    push_lines(
+        state,
+        content.trim_start(),
+        &marker,
+        &" ".repeat(marker.len()),
+    );
+    state.ensure_newlines(1);
 }
 
 fn emit_blockquote(el: ElementRef<'_>, state: &mut State) {
+    let mut inner = state.nested();
+    emit_children(el, &mut inner);
     state.ensure_newlines(2);
-    // Collect all content, then prefix each line with "> "
-    let mut inner_state = State {
-        depth: state.depth,
-        ..Default::default()
-    };
-    for child in (*el).children() {
-        emit_node(child, &mut inner_state);
-    }
-    let inner = finalize(inner_state.buf);
-    for line in inner.lines() {
-        state.push_str("> ");
+    push_lines(state, &finalize(inner.buf), "> ", "> ");
+    state.ensure_newlines(2);
+}
+
+fn push_lines(state: &mut State, content: &str, first: &str, rest: &str) {
+    for (i, line) in content.lines().enumerate() {
+        if i > 0 {
+            state.buf.push('\n');
+        }
+        state.push_str(if i == 0 { first } else { rest });
         state.push_str(line);
-        state.buf.push('\n');
-        state.pending_nl = 0;
     }
-    state.ensure_newlines(2);
+}
+
+/// Whether a table only positions content: it holds another table, or never has two columns.
+fn is_layout_table(el: ElementRef<'_>) -> bool {
+    let columns = |row: ElementRef<'_>| {
+        row.children()
+            .filter_map(ElementRef::wrap)
+            .filter(|cell| matches!(cell.value().name(), "td" | "th"))
+            .count()
+    };
+    descendant_elements(el).any(|child| child.value().name() == "table")
+        || !descendant_elements(el).any(|child| child.value().name() == "tr" && columns(child) > 1)
 }
 
 fn emit_table(el: ElementRef<'_>, state: &mut State) {
     state.ensure_newlines(2);
-    let prev_table = state.table_state.take();
-    state.table_state = Some(TableState {
-        headers: vec![],
-        rows: vec![],
-        current_row: vec![],
-        current_cell: String::new(),
-        in_head: false,
-    });
-    for child in (*el).children() {
-        emit_node(child, state);
+    let outer = state.table_state.take();
+    if is_layout_table(el) {
+        emit_children(el, state);
+    } else {
+        for child in el.children().filter_map(ElementRef::wrap) {
+            if child.value().name() == "caption" {
+                emit_element(child, state);
+            }
+        }
+        state.table_state = Some(TableState::default());
+        for child in el.children().filter_map(ElementRef::wrap) {
+            if child.value().name() != "caption" {
+                emit_element(child, state);
+            }
+        }
+        let table = state.table_state.take().unwrap_or_default();
+        state.push_str(&gfm_table(&table.rows));
     }
-    let ts = state
-        .table_state
-        .take()
-        .expect("BUG: table state missing after table");
-    state.flush_pending();
-    emit_gfm_table(ts, &mut state.buf);
-    state.pending_nl = 0;
-    state.table_state = prev_table;
+    state.table_state = outer;
     state.ensure_newlines(2);
 }
 
-fn emit_thead(el: ElementRef<'_>, state: &mut State) {
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.in_head = true;
-    }
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.in_head = false;
-    }
-}
-
-fn emit_tbody(el: ElementRef<'_>, state: &mut State) {
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.in_head = false;
-    }
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-}
-
 fn emit_tr(el: ElementRef<'_>, state: &mut State) {
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.current_row.clear();
-    }
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-    if let Some(ts) = state.table_state.as_mut() {
-        let row = std::mem::take(&mut ts.current_row);
-        if ts.in_head || ts.headers.is_empty() {
-            ts.headers = row;
-        } else {
-            ts.rows.push(row);
+    emit_children(el, state);
+    if let Some(table) = state.table_state.as_mut() {
+        let row = std::mem::take(&mut table.current_row);
+        if !row.is_empty() {
+            table.rows.push(row);
         }
     }
 }
 
 fn emit_td(el: ElementRef<'_>, state: &mut State) {
-    if let Some(ts) = state.table_state.as_mut() {
-        ts.current_cell.clear();
-    }
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-    if let Some(ts) = state.table_state.as_mut() {
-        let cell = std::mem::take(&mut ts.current_cell);
-        ts.current_row.push(cell.trim().to_string());
-    }
-}
-
-fn emit_block_container(el: ElementRef<'_>, state: &mut State) {
-    state.ensure_newlines(2);
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-    state.ensure_newlines(2);
-}
-
-fn emit_inline_container(el: ElementRef<'_>, state: &mut State) {
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-}
-
-fn emit_fallback(el: ElementRef<'_>, state: &mut State) {
-    for child in (*el).children() {
-        emit_node(child, state);
-    }
-}
-
-fn emit_gfm_table(ts: TableState, buf: &mut String) {
-    if ts.headers.is_empty() {
+    if state.table_state.is_none() {
+        emit_container(el, state);
         return;
     }
-    let col_count = ts.headers.len();
-    buf.push('|');
-    for h in &ts.headers {
-        buf.push(' ');
-        buf.push_str(h);
-        buf.push_str(" |");
+    let cell = one_line(el, state).trim().replace('|', "\\|");
+    if let Some(table) = state.table_state.as_mut() {
+        table.current_row.push(cell);
     }
-    buf.push('\n');
-    buf.push('|');
-    for _ in 0..col_count {
-        buf.push_str(" --- |");
-    }
-    buf.push('\n');
-    for row in &ts.rows {
-        buf.push('|');
-        let cells_written = row.len().min(col_count);
-        for cell in row.iter().take(cells_written) {
-            buf.push(' ');
-            buf.push_str(cell);
-            buf.push_str(" |");
+}
+
+/// The first row is the header, which GFM requires. Short rows are padded.
+fn gfm_table(rows: &[Vec<String>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    for (i, row) in rows.iter().enumerate() {
+        let mut line = String::from("|");
+        for column in 0..columns {
+            line.push(' ');
+            line.push_str(row.get(column).map_or("", String::as_str));
+            line.push_str(" |");
         }
-        for _ in cells_written..col_count {
-            buf.push_str("  |");
+        lines.push(line);
+        if i == 0 {
+            lines.push(format!("|{}", " --- |".repeat(columns)));
         }
-        buf.push('\n');
     }
+    lines.join("\n")
 }
 
 /// Collect all inline text from an element's subtree as a single normalized string.
@@ -1085,5 +1135,167 @@ mod tests {
             .next()
             .unwrap();
         let _ = element_to_markdown(template);
+    }
+
+    #[test]
+    fn inline_formatting_is_kept() {
+        for (html, expected) in [
+            // Links inside emphasis, and emphasis inside links
+            (
+                r#"<p>See <strong><a href="/r">the report</a></strong> now</p>"#,
+                "See **[the report](/r)** now",
+            ),
+            (
+                r#"<p><em>By <a href="/ann">Ann</a></em></p>"#,
+                "*By [Ann](/ann)*",
+            ),
+            (r#"<a href="/x">go <b>now</b></a>"#, "[go **now**](/x)"),
+            (
+                r#"<b><img src="/i.png" alt="a [b]"></b>"#,
+                r"**![a \[b\]](/i.png)**",
+            ),
+            // Spaces move out of the markers
+            ("<p><b>Note: </b>read this</p>", "**Note:** read this"),
+            ("<p>a<i> b </i>c</p>", "a *b* c"),
+            (r#"<p>a<a href="/x"> b </a>c</p>"#, "a [b](/x) c"),
+            ("<p>a<b> </b>b</p>", "a b"),
+            // Nested elements of the same kind add one pair of markers
+            ("<b><strong>x</strong></b>", "**x**"),
+            ("<b><i><b>x</b></i></b>", "***x***"),
+            // Markers cannot span blocks
+            ("<b><p>one</p><p>two</p></b>", "one\n\ntwo"),
+            // Code
+            ("<p><code>`a`</code></p>", "`` `a` ``"),
+            ("<p>a<code></code>b</p>", "ab"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn link_destinations_cannot_end_the_link() {
+        for (url, expected) in [
+            ("/a_(b)", "/a_(b)"),
+            ("/a_(b", "/a_%28b"),
+            ("/a)b(", "/a%29b%28"),
+            (" /a b\n<c> ", "/a%20b%3Cc%3E"),
+        ] {
+            let html = format!(r#"<a href="{url}">x</a>"#);
+            assert_eq!(md(&html), format!("[x]({expected})"), "{url}");
+        }
+    }
+
+    #[test]
+    fn links_and_headings_stay_on_one_line() {
+        assert_eq!(
+            md(r#"<a href="/x"><div>Card</div><h3>Title</h3><ul><li>a</li></ul></a>"#),
+            "[Card Title a](/x)"
+        );
+        assert_eq!(
+            md("<h2>One<br>two <b>three</b></h2>"),
+            "## One two **three**"
+        );
+        assert_eq!(md("<h2> </h2><p>a</p>"), "a");
+    }
+
+    #[test]
+    fn list_items_hold_blocks() {
+        assert_eq!(
+            md("<ul><li><p>one</p><p>two</p></li><li><p>three</p></li><li></li></ul>"),
+            "* one\n\n  two\n* three"
+        );
+        assert_eq!(
+            md("<ol><li>one<ul><li>sub<ol start=\"3\"><li>x</li></ol></li></ul>after</li><li>two</li></ol>"),
+            "1. one\n   * sub\n\n     3. x\n\n   after\n2. two"
+        );
+        assert_eq!(
+            md("<ul><li>code<pre>a\n  b</pre></li></ul>"),
+            "* code\n\n  ```\n  a\n    b\n  ```"
+        );
+    }
+
+    #[test]
+    fn pre_text_is_copied_as_it_is() {
+        assert_eq!(
+            md("<pre><b>a</b> * b<br>c<div>d</div><div>e</div></pre>"),
+            "```\na * b\nc\nd\ne\n```"
+        );
+    }
+
+    #[test]
+    fn table_cells_stay_on_one_line() {
+        assert_eq!(
+            md("<table><caption>Cap</caption><tr><td>a|b</td><td><p>c</p><ul><li>d</li></ul></td></tr>\
+                <tr><td>1</td><td>2</td><td><a href=\"/x\">3</a></td></tr><tr></tr></table>"),
+            "Cap\n\n| a\\|b | c d |  |\n| --- | --- | --- |\n| 1 | 2 | [3](/x) |"
+        );
+    }
+
+    #[test]
+    fn every_header_row_is_kept() {
+        assert_eq!(
+            md("<table><thead><tr><th>a</th><th>b</th></tr><tr><th>c</th><th>d</th></tr></thead></table>"),
+            "| a | b |\n| --- | --- |\n| c | d |"
+        );
+    }
+
+    #[test]
+    fn layout_tables_become_blocks() {
+        assert_eq!(
+            md("<table><tr><td><h1>Hi</h1><p>one</p></td></tr><tr><td><table><tr><td>a</td><td>b</td></tr></table></td></tr></table>"),
+            "# Hi\n\none\n\n| a | b |\n| --- | --- |"
+        );
+    }
+
+    #[test]
+    fn emphasis_next_to_punctuation_still_closes() {
+        for (html, expected) in [
+            ("<b>Note:</b>read", "**Note:** read"),
+            (r#"<b><a href="/x">a</a></b>b"#, "**[a](/x)** b"),
+            ("a<b>(b)</b>c", "a **(b)** c"),
+            ("<b>Note</b>s", "**Note**s"),
+            ("<b>a.</b><i>b</i>", "**a.** *b*"),
+            ("<b>a</b><b>b</b><b> c</b>", "**ab** **c**"),
+            ("<b>a</b><b><i>b</i></b>", "**a** ***b***"),
+            ("<code>a</code><code>b</code>c", "`a` `b`c"),
+            ("<b>a.</b>, b", "**a.**, b"),
+            ("(<b>[b]</b>)", "(**[b]**)"),
+            ("<b>a.<i>(b)</i></b>", "**a. *(b)***"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn text_is_escaped_only_when_asked() {
+        let html =
+            "<h2>1 * 2 #</h2><p># a &lt;b&gt;<br>- c <b>*d*</b>!<img src=\"/i\" alt=\"[e]\"></p>\
+            <p><span>1</span>. f <code>*g*</code></p><pre>*h* &lt;i&gt;</pre>\
+            <table><tr><td>|j|*k*</td><td><a href=\"/_l_\">[m]</a></td></tr></table>";
+        let doc = Html::parse_document(html);
+        let body = doc
+            .select(&Selector::parse("body").unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(
+            element_to_escaped_markdown(body),
+            [
+                r"## 1 \* 2 \#",
+                "",
+                r"\# a \<b>",
+                r"\- c **\*d\***\!![\[e\]](/i)",
+                "",
+                r"1\. f `*g*`",
+                "",
+                "```",
+                "*h* <i>",
+                "```",
+                "",
+                r"| \|j\|\*k\* | [\[m\]](/_l_) |",
+                "| --- | --- |",
+            ]
+            .join("\n")
+        );
+        assert!(element_to_markdown(body).starts_with("## 1 * 2 #\n\n# a <b>"));
     }
 }

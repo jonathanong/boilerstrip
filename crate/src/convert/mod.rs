@@ -19,6 +19,7 @@
 //! assert!(result.content.contains("Hello"));
 //! ```
 
+mod escape;
 pub mod filter;
 pub mod markdown;
 pub mod parser;
@@ -118,7 +119,11 @@ pub fn convert(html: &str, options: &ConvertOptions) -> ConvertResult {
 
     // Emit Markdown via custom tree walker (no additional parse).
     let content = content_root
-        .map(|el| markdown::element_to_markdown(el))
+        .map(if options.escape_text {
+            markdown::element_to_escaped_markdown
+        } else {
+            markdown::element_to_markdown
+        })
         .unwrap_or_default();
 
     ConvertResult {
