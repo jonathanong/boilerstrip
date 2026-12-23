@@ -57,12 +57,13 @@ pub struct LearnOptions {
 
 pub struct ConvertOptions {
     pub removals: Option<Removals>,
-    pub css_selectors_to_remove: Option<Vec<String>>,
-    pub content_selectors: Option<Vec<String>>,
-    pub link_text_content_to_remove: Option<Vec<String>>,
-    pub link_hrefs_to_remove: Option<Vec<String>>,
-    pub link_rel_tokens_to_remove: Option<Vec<String>>,
-    pub use_text_density_filter: Option<bool>,
+    pub css_selectors_to_remove: Vec<String>,
+    pub content_selectors: Vec<String>,
+    pub link_text_content_to_remove: Vec<String>,
+    pub link_hrefs_to_remove: Vec<String>,
+    pub link_rel_tokens_to_remove: Vec<String>,
+    pub use_text_density_filter: bool,
+    pub escape_text: bool,
 }
 
 pub struct ConvertResult {
@@ -70,7 +71,7 @@ pub struct ConvertResult {
     pub lang: Option<String>,
     pub canonical_url: Option<String>,
     pub meta: serde_json::Map<String, serde_json::Value>,
-    pub links: serde_json::Map<String, serde_json::Value>,
+    pub link: serde_json::Map<String, serde_json::Value>,
     pub content: String,
 }
 ```

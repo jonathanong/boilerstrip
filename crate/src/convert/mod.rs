@@ -19,6 +19,7 @@
 //! assert!(result.content.contains("Hello"));
 //! ```
 
+mod escape;
 pub mod filter;
 pub mod markdown;
 pub mod parser;
@@ -118,7 +119,11 @@ pub fn convert(html: &str, options: &ConvertOptions) -> ConvertResult {
 
     // Emit Markdown via custom tree walker (no additional parse).
     let content = content_root
-        .map(|el| markdown::element_to_markdown(el))
+        .map(if options.escape_text {
+            markdown::element_to_escaped_markdown
+        } else {
+            markdown::element_to_markdown
+        })
         .unwrap_or_default();
 
     ConvertResult {
@@ -141,6 +146,95 @@ mod tests {
         let result = convert(html, &ConvertOptions::default());
         assert_eq!(result.title, Some("My Page".to_string()));
         assert!(result.content.contains("Hello"));
+    }
+
+    #[test]
+    fn convert_escapes_text_only_when_asked() {
+        for (escape_text, expected) in [(false, "5 * 3 * 2"), (true, r"5 \* 3 \* 2")] {
+            let options = ConvertOptions {
+                escape_text,
+                ..Default::default()
+            };
+            assert_eq!(
+                convert("<p>5 * 3 * 2</p>", &options).content.trim(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_heading_keeps_its_trailing_hashes() {
+        let options = ConvertOptions {
+            escape_text: true,
+            ..Default::default()
+        };
+        for (text, expected) in [
+            ("#", r"## \#"),
+            ("##", r"## #\#"),
+            ("C #", r"## C \#"),
+            ("C#", "## C#"),
+        ] {
+            let html = format!("<h2>{text}</h2>");
+            assert_eq!(convert(&html, &options).content.trim(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn code_blocks_keep_their_whitespace() {
+        let pre = "<pre>a  \n\n\nb</pre>";
+        for (html, expected) in [
+            (pre.to_string(), "```\na  \n\n\nb\n```"),
+            (
+                format!("<ul><li>{pre}</li></ul>"),
+                "* ```\n  a  \n  \n  \n  b\n  ```",
+            ),
+            (
+                format!("<blockquote>{pre}</blockquote>"),
+                "> ```\n> a  \n> \n> \n> b\n> ```",
+            ),
+        ] {
+            assert_eq!(
+                convert(&html, &ConvertOptions::default()).content,
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_noncharacter_cannot_hide_markdown() {
+        let options = ConvertOptions {
+            escape_text: true,
+            ..ConvertOptions::default()
+        };
+        let result = convert("<p>1\u{FDD0}. x</p><pre>a\u{FDD0}b\u{FDD0}</pre>", &options);
+        assert_eq!(result.content, "1\\. x\n\n```\na\u{FDD0}b\u{FDD0}\n```");
+    }
+
+    #[test]
+    fn a_language_cannot_break_its_fence() {
+        let html = "<pre><code class=\"language-a`b\"># code</code></pre>";
+        let result = convert(html, &ConvertOptions::default());
+        assert_eq!(result.content, "```\n# code\n```");
+    }
+
+    #[test]
+    fn alt_text_keeps_its_brackets_and_backslashes() {
+        let result = convert(r#"<img src="/x" alt="\[">"#, &ConvertOptions::default());
+        assert_eq!(result.content, r"![\\\[](/x)");
+    }
+
+    #[test]
+    fn one_wide_row_does_not_pad_a_long_table() {
+        let html = format!(
+            "<table>{}<tr>{}</tr></table>",
+            "<tr><td>a</td></tr>".repeat(2000),
+            "<td>b</td>".repeat(2000)
+        );
+        let result = convert(&html, &ConvertOptions::default());
+        assert!(result.content.len() < html.len());
+        assert!(result.content.starts_with("a\n\na"));
+        assert!(result.content.ends_with("b\n\nb"));
     }
 
     #[test]

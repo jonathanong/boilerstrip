@@ -19,6 +19,11 @@ export interface ConvertOptions {
   linkRelTokensToRemove?: Array<string>
   /** When `true`, use text-density scoring to locate the main content element. */
   useTextDensityFilter?: boolean
+  /**
+   * When `true`, text that looks like Markdown or HTML is escaped, so that a renderer shows it
+   * as it was on the page.
+   */
+  escapeText?: boolean
 }
 
 export interface ConvertResult {
