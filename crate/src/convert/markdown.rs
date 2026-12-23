@@ -22,41 +22,52 @@ fn write_markdown(root: ElementRef<'_>, escape_text: bool) -> String {
     };
     emit_children(root, &mut state);
     let markdown = finalize(state.buf);
-    let lines: Vec<&str> = markdown
-        .lines()
-        .map(|line| line.strip_suffix(KEEP_LINE).unwrap_or(line))
-        .collect();
-    lines.join("\n")
+    let mut out = String::with_capacity(markdown.len());
+    for line in markdown.lines() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if let Some(line) = line.strip_suffix(HARD_BREAK) {
+            out.push_str(line);
+            out.push_str("  ");
+        } else {
+            out.push_str(line.strip_suffix(KEEP_LINE).unwrap_or(line));
+        }
+    }
+    out
 }
 
 /// Ends each line of a code block until the document is complete, so that [`finalize`] keeps the
-/// line's trailing spaces, or a blank line. It is a Unicode noncharacter, and inline text drops it
-/// before escaping, so a page cannot use it to hide Markdown.
+/// line's trailing spaces, or a blank line. Like [`HARD_BREAK`] it is a Unicode noncharacter, and
+/// inline text drops both before escaping, so a page cannot use them to hide Markdown.
 const KEEP_LINE: char = '\u{FDD0}';
 
+/// Ends a line that a `<br>` broke, until the document is complete.
+const HARD_BREAK: char = '\u{FDD1}';
+
+/// Removes trailing spaces and repeated blank lines, and breaks that no text follows.
 fn finalize(buf: String) -> String {
     let mut out = String::with_capacity(buf.len());
-    let mut blank_run = 0usize;
-    let mut has_content = false;
+    let mut blank = false;
+    let mut hard_break = false;
     for line in buf.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.trim().is_empty() {
-            if has_content {
-                blank_run += 1;
-            }
-        } else {
-            if has_content && blank_run > 0 {
+        let text = line.strip_suffix(HARD_BREAK).unwrap_or(line);
+        let trimmed = text.trim_end();
+        if trimmed.is_empty() {
+            blank = true;
+            continue;
+        }
+        if !out.is_empty() {
+            if blank {
                 out.push('\n');
+            } else if hard_break {
+                out.push(HARD_BREAK);
             }
-            blank_run = 0;
-            has_content = true;
-            out.push_str(trimmed);
             out.push('\n');
         }
-    }
-    // Remove the trailing newline added in the loop, then trim
-    if out.ends_with('\n') {
-        out.pop();
+        out.push_str(trimmed);
+        blank = false;
+        hard_break = text.len() < line.len();
     }
     out
 }
@@ -76,7 +87,10 @@ struct State {
     escape_text: bool,
     /// The emphasis or code marker that the buffer ends with.
     closed_marker: Option<&'static str>,
-    list_stack: Vec<ListKind>,
+    /// The list that this is a direct child of.
+    list: Option<ListKind>,
+    /// The width of the last item's marker in `list`.
+    item_indent: usize,
     table_state: Option<TableState>,
     depth: usize,
 }
@@ -136,8 +150,12 @@ impl State {
         }
     }
 
+    fn push_break(&mut self) {
+        self.push_str(&format!("{HARD_BREAK}\n"));
+    }
+
     fn list_marker(&mut self) -> String {
-        match self.list_stack.last_mut() {
+        match &mut self.list {
             Some(ListKind::Ordered(n)) => {
                 *n += 1;
                 format!("{}. ", *n - 1)
@@ -208,7 +226,7 @@ fn normalize_inline_text(s: &str) -> String {
                 out.push(' ');
                 last_was_space = true;
             }
-        } else if ch != KEEP_LINE {
+        } else if ch != KEEP_LINE && ch != HARD_BREAK {
             out.push(ch);
             last_was_space = false;
         }
@@ -307,7 +325,7 @@ fn has_block_descendant(el: ElementRef<'_>) -> bool {
 
 fn emit_block(name: &str, el: ElementRef<'_>, state: &mut State) -> bool {
     match name {
-        "br" => state.push_str("  \n"),
+        "br" => state.push_break(),
         "hr" => {
             state.ensure_newlines(2);
             state.push_str("---");
@@ -412,12 +430,39 @@ fn emit_emphasis(
     };
     *flag(&mut inner) = true;
     emit_children(el, &mut inner);
-    let text = inner.buf.trim();
+    // Markers cannot span the blank line that two breaks make, so each part gets its own.
+    let line_end = format!("{HARD_BREAK}\n");
+    let mut part = String::new();
+    for line in inner.buf.split_inclusive(&line_end) {
+        if line.trim_end_matches(&line_end).trim().is_empty() {
+            push_emphasis(state, std::mem::take(&mut part), marker);
+            push_emphasis(state, line.to_string(), marker);
+        } else {
+            part.push_str(line);
+        }
+    }
+    push_emphasis(state, part, marker);
+}
+
+/// Adds the content between markers. The spaces and the break at its edges stay outside of them.
+fn push_emphasis(state: &mut State, mut content: String, marker: &'static str) {
+    let ends_with_break = content.ends_with('\n');
+    if ends_with_break {
+        content.truncate(content.len() - HARD_BREAK.len_utf8() - 1);
+    }
+    push_marked(state, &content, marker);
+    if ends_with_break {
+        state.push_break();
+    }
+}
+
+fn push_marked(state: &mut State, content: &str, marker: &'static str) {
+    let text = content.trim();
     if text.is_empty() {
-        push_wrapped(state, &inner.buf, str::to_string);
+        push_wrapped(state, content, str::to_string);
         return;
     }
-    if inner.buf.starts_with(char::is_whitespace) {
+    if content.starts_with(char::is_whitespace) {
         state.push_space();
     }
     let continues = state.closed_marker == Some(marker)
@@ -443,7 +488,7 @@ fn emit_emphasis(
         state.push_str(&format!("{marker}{text}{marker}"));
     }
     state.closed_marker = Some(marker);
-    if inner.buf.ends_with(char::is_whitespace) {
+    if content.ends_with(char::is_whitespace) {
         state.push_space();
         state.closed_marker = None;
     }
@@ -456,14 +501,15 @@ fn ends_with_punctuation(text: &str) -> bool {
 }
 
 fn emit_a(el: ElementRef<'_>, state: &mut State) {
-    let href = el.value().attr("href").filter(|_| !state.in_link);
-    let was_in_link = state.in_link;
-    state.in_link |= href.is_some();
-    let text = one_line(el, state);
-    state.in_link = was_in_link;
-    push_wrapped(state, &text, |text| match href {
-        Some(href) => format!("[{text}]({})", link_destination(href)),
-        None => text.to_string(),
+    let Some(href) = el.value().attr("href").filter(|_| !state.in_link) else {
+        emit_children(el, state);
+        return;
+    };
+    let mut link = state.nested();
+    link.in_link = true;
+    let text = one_line(el, &link);
+    push_wrapped(state, &text, |text| {
+        format!("[{text}]({})", link_destination(href))
     });
 }
 
@@ -582,13 +628,20 @@ fn emit_pre(el: ElementRef<'_>, state: &mut State) {
 }
 
 fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
+    let in_list = state.list.is_some();
     // Only a list that starts at 1 may follow the item's text without a blank line.
-    let tight = state.in_list_item && !matches!(kind, ListKind::Ordered(start) if start != 1);
+    let tight =
+        (in_list || state.in_list_item) && !matches!(kind, ListKind::Ordered(start) if start != 1);
+    let mut inner = State {
+        list: Some(kind),
+        ..state.nested()
+    };
+    emit_children(el, &mut inner);
     state.ensure_newlines(if tight { 1 } else { 2 });
-    state.list_stack.push(kind);
-    emit_children(el, state);
-    state.list_stack.pop();
-    state.ensure_newlines(2);
+    // A list directly inside a list belongs to the item before it.
+    let indent = " ".repeat(state.item_indent);
+    push_lines(state, &finalize(inner.buf), &indent, &indent);
+    state.ensure_newlines(if in_list { 1 } else { 2 });
 }
 
 fn emit_li(el: ElementRef<'_>, state: &mut State) {
@@ -599,6 +652,7 @@ fn emit_li(el: ElementRef<'_>, state: &mut State) {
     emit_children(el, &mut inner);
     let content = finalize(inner.buf);
     let marker = state.list_marker();
+    state.item_indent = marker.len();
     state.ensure_newlines(1);
     // Later lines line up with the item's text. Otherwise they would end the list.
     push_lines(
@@ -745,8 +799,48 @@ mod tests {
 
     #[test]
     fn br_emits_hard_break() {
-        let result = md("<p>Hello<br>World</p>");
-        assert!(result.contains("Hello") && result.contains("World"));
+        for (html, expected) in [
+            ("<p>Hello<br>World</p>", "Hello  \nWorld"),
+            ("<p>Hello<br></p><p>World<br></p>", "Hello\n\nWorld"),
+            ("<p>Hello<br><br><br>World</p>", "Hello\n\nWorld"),
+            ("<ul><li>a<br>b<br></li></ul>", "* a  \n  b"),
+            ("<blockquote>a<br>b</blockquote>", "> a  \n> b"),
+            ("<h2>a<br>b</h2>", "## a b"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn emphasis_does_not_span_blank_lines() {
+        for (tag, marker) in [("b", "**"), ("i", "*"), ("s", "~~")] {
+            let html = format!("<{tag}>a<br>b<br> <br>c<br></{tag}>d");
+            let expected = format!("{marker}a  \nb{marker}\n\n{marker}c{marker}  \nd");
+            assert_eq!(md(&html), expected);
+        }
+        assert_eq!(md("<b><br>a<i>b<br><br>c</i></b>"), "**a*b***\n\n***c***");
+    }
+
+    #[test]
+    fn a_list_directly_inside_a_list_stays_nested() {
+        for (html, expected) in [
+            (
+                "<ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>",
+                "* a\n  * b\n* c",
+            ),
+            (
+                "<ol><li>a</li><ol><li>b</li><ol><li>c</li></ol></ol><li>d</li></ol>",
+                "1. a\n   1. b\n      1. c\n2. d",
+            ),
+            ("<ol start=10><ul><li>a</li></ul></ol>", "* a"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn an_anchor_without_an_address_keeps_its_blocks() {
+        assert_eq!(md("<a name=s><p>one</p><p>two</p></a>"), "one\n\ntwo");
     }
 
     #[test]
@@ -1050,7 +1144,6 @@ mod tests {
 
     #[test]
     fn nested_ordered_list() {
-        // Nested ol: inner ol has list_depth() > 0 so ensure_newlines is not called
         let result = md("<ol><li>outer<ol><li>inner</li></ol></li></ol>");
         assert!(result.contains("outer"), "outer item should appear");
         assert!(result.contains("inner"), "inner item should appear");
@@ -1109,26 +1202,20 @@ mod tests {
     }
 
     #[test]
-    fn orphan_li_uses_empty_list_prefix() {
-        // <li> outside <ul>/<ol> — list_prefix() returns "" (no list on the stack)
+    fn an_item_outside_a_list_has_no_marker() {
         let result = md("<li>Item text</li>");
         assert!(result.contains("Item text"), "li content should be emitted");
     }
 
     #[test]
     fn pre_text_inside_table_cell_does_not_panic() {
-        // <pre> inside a <td>: pre content goes into a scratch state, not the cell
-        let result = md("<table><tr><td><pre>code here</pre></td></tr></table>");
-        // Content may appear as a code fence in the output (outside the table)
-        let _ = result;
+        let result = md("<table><tr><td><pre>code here</pre></td><td>b</td></tr></table>");
+        assert_eq!(result, "| code here | b |\n| --- | --- |");
     }
 
     #[test]
     fn li_inside_pre_emits_children() {
-        // <li> as a child of <pre> — in_pre is true, so the li branch runs emit_node on children
-        let result = md("<pre><ul><li>item</li></ul></pre>");
-        // Content may or may not be exactly right, but must not panic
-        let _ = result;
+        assert_eq!(md("<pre><ul><li>item</li></ul></pre>"), "```\nitem\n```");
     }
 
     #[test]
@@ -1160,8 +1247,7 @@ mod tests {
 
     #[test]
     fn malformed_table_subelements_do_not_panic() {
-        // When <thead> or <tbody> appear without an enclosing <table> (e.g. malformed HTML),
-        // table_state is None.  The if-let-Some guards in emit_thead/emit_tbody must handle this gracefully.
+        // Rows and cells can appear without an enclosing <table>.
         let html = "<div><template><thead><tr><td>A</td></tr></thead><tbody><tr><td>B</td></tr></tbody></template></div>";
         let doc = Html::parse_fragment(html);
         let template = doc
@@ -1316,7 +1402,7 @@ mod tests {
             [
                 r"## 1 \* 2 \#",
                 "",
-                r"\# a \<b>",
+                "\\# a \\<b>  ",
                 r"\- c **\*d\***\!![\[e\]](/i)",
                 "",
                 r"1\. f `*g*`",
