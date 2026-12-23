@@ -62,8 +62,8 @@ pub struct ConvertOptions {
     pub link_text_content_to_remove: Option<Vec<String>>,
     pub link_hrefs_to_remove: Option<Vec<String>>,
     pub link_rel_tokens_to_remove: Option<Vec<String>>,
-    pub use_text_density_filter: Option<bool>,
-    pub escape_text: Option<bool>,
+    pub use_text_density_filter: bool,
+    pub escape_text: bool,
 }
 
 pub struct ConvertResult {

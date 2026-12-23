@@ -163,6 +163,23 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_keeps_its_trailing_hashes() {
+        let options = ConvertOptions {
+            escape_text: true,
+            ..Default::default()
+        };
+        for (text, expected) in [
+            ("#", r"## \#"),
+            ("##", r"## #\#"),
+            ("C #", r"## C \#"),
+            ("C#", "## C#"),
+        ] {
+            let html = format!("<h2>{text}</h2>");
+            assert_eq!(convert(&html, &options).content.trim(), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn convert_strips_scripts() {
         let html = "<html><body><script>evil();</script><p>Content</p></body></html>";
         let result = convert(html, &ConvertOptions::default());

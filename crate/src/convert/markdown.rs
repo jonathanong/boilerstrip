@@ -500,8 +500,12 @@ fn emit_heading(name: &str, el: ElementRef<'_>, state: &mut State) {
     };
     let text = one_line(el, state);
     let mut text = text.trim().to_string();
-    // A heading may end with its marker, so `C #` would lose the `#`.
-    if state.escape_text && text.trim_end_matches('#').ends_with(' ') && text.ends_with('#') {
+    // A heading may end with its marker, so `C #` and `#` would lose the `#`.
+    let before_marker = text.trim_end_matches('#');
+    if state.escape_text
+        && before_marker.len() < text.len()
+        && (before_marker.is_empty() || before_marker.ends_with(' '))
+    {
         text.insert(text.len() - 1, '\\');
     }
     state.ensure_newlines(2);
