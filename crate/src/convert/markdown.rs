@@ -85,7 +85,7 @@ struct State {
     in_del: bool,
     in_link: bool,
     escape_text: bool,
-    /// The emphasis or code marker that the buffer ends with.
+    /// The last emphasis or code marker added. A space from `push_space` may follow it.
     closed_marker: Option<&'static str>,
     /// The list that this is a direct child of.
     list: Option<ListKind>,
@@ -708,7 +708,6 @@ fn is_layout_table(el: ElementRef<'_>) -> bool {
 
 fn emit_table(el: ElementRef<'_>, state: &mut State) {
     state.ensure_newlines(2);
-    let outer = state.table_state.take();
     if is_layout_table(el) {
         emit_children(el, state);
     } else {
@@ -726,7 +725,6 @@ fn emit_table(el: ElementRef<'_>, state: &mut State) {
         let table = state.table_state.take().unwrap_or_default();
         state.push_str(&gfm_table(&table.rows));
     }
-    state.table_state = outer;
     state.ensure_newlines(2);
 }
 
@@ -1205,8 +1203,7 @@ mod tests {
 
     #[test]
     fn an_item_outside_a_list_has_no_marker() {
-        let result = md("<li>Item text</li>");
-        assert!(result.contains("Item text"), "li content should be emitted");
+        assert_eq!(md("<li>Item text</li>"), "Item text");
     }
 
     #[test]
@@ -1231,20 +1228,16 @@ mod tests {
 
     #[test]
     fn table_subelements_as_root_do_not_panic() {
-        // element_to_markdown called directly on <tbody>/<tr> roots means the "tr" and
-        // "th"/"td" emit_element arms run with table_state=None (no enclosing "table" arm
-        // to initialise it).  The if-let-Some guards must handle that gracefully.
+        // With no enclosing <table>, a row is not collected and each cell is written as a block.
         let doc =
             Html::parse_document("<table><tbody><tr><td>A</td><th>B</th></tr></tbody></table>");
-        // tbody root → children are <tr> → emit_element("tr", table_state=None)
         let tbody = doc
             .select(&Selector::parse("tbody").unwrap())
             .next()
             .unwrap();
-        let _ = element_to_markdown(tbody);
-        // tr root → children are <td>/<th> → emit_element("td"/"th", table_state=None)
+        assert_eq!(element_to_markdown(tbody), "A\n\nB");
         let tr = doc.select(&Selector::parse("tr").unwrap()).next().unwrap();
-        let _ = element_to_markdown(tr);
+        assert_eq!(element_to_markdown(tr), "A\n\nB");
     }
 
     #[test]
