@@ -644,7 +644,7 @@ fn emit_pre(el: ElementRef<'_>, state: &mut State) {
 
 fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
     let Some(inner) = state.prefixed() else {
-        emit_without_prefix(el, state);
+        emit_without_prefix(el, state, 2);
         return;
     };
     let in_list = state.list.is_some();
@@ -665,7 +665,7 @@ fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
 
 fn emit_li(el: ElementRef<'_>, state: &mut State) {
     let Some(inner) = state.prefixed() else {
-        emit_without_prefix(el, state);
+        emit_without_prefix(el, state, 1);
         return;
     };
     let mut inner = State {
@@ -689,7 +689,7 @@ fn emit_li(el: ElementRef<'_>, state: &mut State) {
 
 fn emit_blockquote(el: ElementRef<'_>, state: &mut State) {
     let Some(mut inner) = state.prefixed() else {
-        emit_without_prefix(el, state);
+        emit_without_prefix(el, state, 2);
         return;
     };
     emit_children(el, &mut inner);
@@ -698,10 +698,10 @@ fn emit_blockquote(el: ElementRef<'_>, state: &mut State) {
     state.ensure_newlines(2);
 }
 
-fn emit_without_prefix(el: ElementRef<'_>, state: &mut State) {
-    state.ensure_newlines(1);
+fn emit_without_prefix(el: ElementRef<'_>, state: &mut State, newlines: usize) {
+    state.ensure_newlines(newlines);
     emit_children(el, state);
-    state.ensure_newlines(1);
+    state.ensure_newlines(newlines);
 }
 
 fn push_lines(state: &mut State, content: &str, first: &str, rest: &str) {
@@ -1191,6 +1191,18 @@ mod tests {
             assert_eq!(deep.matches('a').count(), 2_000, "{open}");
             assert!(deep.len() <= nested(20).len(), "{open}: {}", deep.len());
         }
+    }
+
+    #[test]
+    fn deepest_quote_stays_apart_from_the_text_around_it() {
+        let html = format!(
+            "{}<p>before</p><blockquote>quote</blockquote>after{}",
+            "<blockquote>".repeat(20),
+            "</blockquote>".repeat(20)
+        );
+        let blank = format!("\n{}\n", "> ".repeat(20).trim_end());
+        let parts: Vec<_> = md(&html).split(&blank).map(str::to_owned).collect();
+        assert_eq!(parts.len(), 3, "{parts:?}");
     }
 
     #[test]
