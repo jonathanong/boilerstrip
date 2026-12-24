@@ -77,7 +77,8 @@ struct State {
     buf: String,
     pending_nl: usize,
     in_pre: bool,
-    /// Inside `<code>`, the text that is not in a code span yet. A [`HARD_BREAK`] marks each break.
+    /// Inside `<code>`, the text that is not in a code span yet. A [`HARD_BREAK`] marks each break,
+    /// except where everything stays on one line: there a break is a space.
     code: Option<String>,
     /// Everything has to stay on one line: a heading, link text, or a table cell.
     one_line: bool,
@@ -553,6 +554,8 @@ fn emit_img(el: ElementRef<'_>, state: &mut State) {
                 .replace('\\', "\\\\")
                 .replace('[', "\\[")
                 .replace(']', "\\]")
+                // It could pair with the marker of a code span.
+                .replace('`', "\\`")
         };
         flush_code(state);
         state.push_str(&format!("![{alt}]({src})"));
@@ -609,9 +612,16 @@ fn push_code_span(state: &mut State, text: &str) {
         }
         return;
     }
-    let fence = "`".repeat(count_max_consecutive_backticks(text) + 1);
     // Renderers remove one space from each side when both sides have one.
     let edge_spaces = text.starts_with(' ') && text.ends_with(' ');
+    if edge_spaces && state.one_line {
+        // `one_line` would collapse the padding, so the spaces go outside of the span.
+        state.push_str(" ");
+        push_code_span(state, text.trim());
+        state.push_str(" ");
+        return;
+    }
+    let fence = "`".repeat(count_max_consecutive_backticks(text) + 1);
     let pad = if edge_spaces || text.starts_with('`') || text.ends_with('`') {
         " "
     } else {
@@ -1524,6 +1534,10 @@ mod tests {
             (r#"<b><code><a href="/a">A</a></code></b>"#, "**[`A`](/a)**"),
             (r##"<code>a<a href="#a"></a>b</code>"##, "`ab`"),
             (r#"<code>a<a href="/x"> </a>b</code>"#, "`a b`"),
+            (
+                r#"<code>new<a href="/Foo"> Foo </a>()</code>"#,
+                "`new` [`Foo`](/Foo) `()`",
+            ),
             ("<code>a<a name=x>b</a></code>", "`ab`"),
             (r#"<a href="/x"><code>a</code></a>"#, "[`a`](/x)"),
             (
@@ -1535,6 +1549,7 @@ mod tests {
             ("<code>a <br>\n <span> b</span></code>", "`a`  \n`b`"),
             ("<code>a<br></code>", "`a`"),
             ("<h2><code>a<br>b</code></h2>", "## `a b`"),
+            ("<h2>a<code> b </code>c</h2>", "## a `b` c"),
             (
                 "<table><tr><td><code>a<br>b</code></td><td>c</td></tr></table>",
                 "| `a b` | c |\n| --- | --- |",
@@ -1544,6 +1559,10 @@ mod tests {
             (
                 r#"<code>a<img src="/x.png" alt="x">b<img alt="y">c</code>"#,
                 "`a`![x](/x.png)`bc`",
+            ),
+            (
+                r#"<code>a<img src="/x.png" alt="x`y">b</code>"#,
+                r"`a`![x\`y](/x.png)`b`",
             ),
             (
                 r#"<code><a href="/a"><img src="/x.png" alt="x">b</a></code>"#,
