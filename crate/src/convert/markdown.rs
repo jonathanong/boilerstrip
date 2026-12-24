@@ -77,6 +77,8 @@ struct State {
     buf: String,
     pending_nl: usize,
     in_pre: bool,
+    /// Inside `<code>`, the text that is not in a code span yet. A [`HARD_BREAK`] marks each break.
+    code: Option<String>,
     /// Everything has to stay on one line: a heading, link text, or a table cell.
     one_line: bool,
     in_list_item: bool,
@@ -112,6 +114,7 @@ impl State {
     /// A separate buffer for part of the document. Emphasis carries over, so it is not repeated.
     fn nested(&self) -> State {
         State {
+            code: self.code.as_ref().map(|_| String::new()),
             in_strong: self.in_strong,
             in_em: self.in_em,
             in_del: self.in_del,
@@ -194,6 +197,10 @@ fn emit_node(node: NodeRef<'_, Node>, state: &mut State) {
                 return;
             }
             let normalized = normalize_inline_text(s);
+            if let Some(code) = &mut state.code {
+                code.push_str(&normalized);
+                return;
+            }
             // Skip whitespace-only text nodes at block boundaries (pending_nl > 0 means
             // a block separator has already been queued; a lone space would be spurious).
             if normalized.trim().is_empty() && state.pending_nl > 0 {
@@ -261,6 +268,8 @@ fn emit_element(el: ElementRef<'_>, state: &mut State) {
         // Not content.
     } else if state.in_pre {
         emit_in_pre(name, el, state);
+    } else if state.code.is_some() {
+        emit_in_code(name, el, state);
     } else if state.one_line && is_block(name) {
         state.push_space();
         emit_children(el, state);
@@ -409,6 +418,7 @@ fn one_line(el: ElementRef<'_>, state: &State) -> String {
         ..state.nested()
     };
     emit_children(el, &mut inner);
+    flush_code(&mut inner);
     normalize_inline_text(&inner.buf)
 }
 
@@ -521,6 +531,12 @@ fn emit_a(el: ElementRef<'_>, state: &mut State) {
     let mut link = state.nested();
     link.in_link = true;
     let text = one_line(el, &link);
+    if let Some(code) = state.code.as_mut().filter(|_| text.trim().is_empty()) {
+        // A link without content does not split the code around it.
+        code.push_str(&text);
+        return;
+    }
+    flush_code(state);
     push_wrapped(state, &text, |text| {
         format!("[{text}]({})", link_destination(href))
     });
@@ -538,17 +554,62 @@ fn emit_img(el: ElementRef<'_>, state: &mut State) {
                 .replace('[', "\\[")
                 .replace(']', "\\]")
         };
+        flush_code(state);
         state.push_str(&format!("![{alt}]({src})"));
     }
 }
 
 fn emit_code(el: ElementRef<'_>, state: &mut State) {
-    let text = collect_inline_text(&el);
+    state.code = Some(String::new());
+    emit_children(el, state);
+    flush_code(state);
+    state.code = None;
+}
+
+/// A code span holds only text, so links, images and breaks go between spans.
+fn emit_in_code(name: &str, el: ElementRef<'_>, state: &mut State) {
+    match name {
+        "a" => emit_a(el, state),
+        "img" => emit_img(el, state),
+        "br" => {
+            let separator = if state.one_line { ' ' } else { HARD_BREAK };
+            state.code.get_or_insert_default().push(separator);
+        }
+        _ => emit_children(el, state),
+    }
+}
+
+/// Writes the text collected in [`State::code`] as code spans, one for each line.
+fn flush_code(state: &mut State) {
+    let code = state.code.as_mut().map(std::mem::take).unwrap_or_default();
+    let mut lines = code.split(HARD_BREAK).peekable();
+    let mut after_break = false;
+    while let Some(line) = lines.next() {
+        let before_break = lines.peek().is_some();
+        let mut text = line;
+        if after_break {
+            text = text.trim_start();
+        }
+        if before_break {
+            text = text.trim_end();
+        }
+        push_code_span(state, &normalize_inline_text(text));
+        if before_break {
+            state.push_break();
+        }
+        after_break = before_break;
+    }
+}
+
+fn push_code_span(state: &mut State, text: &str) {
     if text.trim().is_empty() {
-        state.push_str(&text);
+        // As in `emit_node`, a space is not needed at the start of a block.
+        if state.pending_nl == 0 {
+            state.push_str(text);
+        }
         return;
     }
-    let fence = "`".repeat(count_max_consecutive_backticks(&text) + 1);
+    let fence = "`".repeat(count_max_consecutive_backticks(text) + 1);
     // Renderers remove one space from each side when both sides have one.
     let edge_spaces = text.starts_with(' ') && text.ends_with(' ');
     let pad = if edge_spaces || text.starts_with('`') || text.ends_with('`') {
@@ -798,12 +859,6 @@ fn gfm_table(rows: &[Vec<String>]) -> String {
         }
     }
     lines.join("\n")
-}
-
-/// Collect all inline text from an element's subtree as a single normalized string.
-fn collect_inline_text(el: &ElementRef<'_>) -> String {
-    let raw: String = el.text().collect();
-    normalize_inline_text(&raw)
 }
 
 #[cfg(test)]
@@ -1448,6 +1503,61 @@ mod tests {
     fn code_keeps_the_spaces_at_its_edges() {
         assert_eq!(md("a<code> b </code>c"), "a`  b  `c");
         assert_eq!(md("a<code> b</code>c"), "a` b`c");
+    }
+
+    #[test]
+    fn code_keeps_links_images_and_breaks() {
+        for (html, expected) in [
+            // Links
+            (
+                r#"<code><a href="/api/Foo">Foo</a></code>"#,
+                "[`Foo`](/api/Foo)",
+            ),
+            (
+                r#"<code>List&lt;<a href="/Foo">Foo</a>&gt; x</code>"#,
+                "`List<`[`Foo`](/Foo)`> x`",
+            ),
+            (
+                r#"<code><a href="/a">A</a> <a href="/b"><b>B</b><br>c</a></code>"#,
+                "[`A`](/a) [`B c`](/b)",
+            ),
+            (r#"<b><code><a href="/a">A</a></code></b>"#, "**[`A`](/a)**"),
+            (r##"<code>a<a href="#a"></a>b</code>"##, "`ab`"),
+            (r#"<code>a<a href="/x"> </a>b</code>"#, "`a b`"),
+            ("<code>a<a name=x>b</a></code>", "`ab`"),
+            (r#"<a href="/x"><code>a</code></a>"#, "[`a`](/x)"),
+            (
+                "<p>x</p><p><code> <a href=\"/x\">a</a></code></p>",
+                "x\n\n[`a`](/x)",
+            ),
+            // Breaks
+            ("<code>a<br>b</code>", "`a`  \n`b`"),
+            ("<code>a <br>\n <span> b</span></code>", "`a`  \n`b`"),
+            ("<code>a<br></code>", "`a`"),
+            ("<h2><code>a<br>b</code></h2>", "## `a b`"),
+            (
+                "<table><tr><td><code>a<br>b</code></td><td>c</td></tr></table>",
+                "| `a b` | c |\n| --- | --- |",
+            ),
+            // Images
+            (r#"<code><img src="/x.png" alt="x"></code>"#, "![x](/x.png)"),
+            (
+                r#"<code>a<img src="/x.png" alt="x">b<img alt="y">c</code>"#,
+                "`a`![x](/x.png)`bc`",
+            ),
+            (
+                r#"<code><a href="/a"><img src="/x.png" alt="x">b</a></code>"#,
+                "[![x](/x.png)`b`](/a)",
+            ),
+            // Text in nested elements stays in one span
+            (
+                "<code><code>a </code><i> *b*</i><script>c</script></code>",
+                "`a *b*`",
+            ),
+            ("a<code> </code>b", "a b"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
     }
 
     #[test]
