@@ -14,8 +14,7 @@ on:
           - major
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release
@@ -28,12 +27,13 @@ jobs:
   validate:
     name: Validate
     runs-on: ubuntu-slim
-    timeout-minutes: 420
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -60,7 +60,7 @@ jobs:
     name: Prepare release
     needs: validate
     runs-on: ubuntu-slim
-    timeout-minutes: 420
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.bump.outputs.version }}
     steps:
@@ -183,12 +183,13 @@ jobs:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 420
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.prepare.outputs.version }}
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -235,12 +236,16 @@ jobs:
       - prepare
       - build
     runs-on: ubuntu-slim
-    timeout-minutes: 420
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.prepare.outputs.version }}
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master

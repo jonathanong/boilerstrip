@@ -17,7 +17,7 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository # fork PRs get a read-only token on pull_request
     name: Apply PR labels
     runs-on: ubuntu-latest
-    timeout-minutes: 420
+    timeout-minutes: 30
 
     steps:
       - name: Label pull request
