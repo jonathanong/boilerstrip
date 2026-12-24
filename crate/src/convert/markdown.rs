@@ -92,6 +92,8 @@ struct State {
     /// The width of the last item's marker in `list`.
     item_indent: usize,
     table_state: Option<TableState>,
+    /// How many lists, list items and quotes around this part add a prefix to each line.
+    prefix_levels: usize,
     depth: usize,
 }
 
@@ -115,9 +117,20 @@ impl State {
             in_del: self.in_del,
             in_link: self.in_link,
             escape_text: self.escape_text,
+            prefix_levels: self.prefix_levels,
             depth: self.depth,
             ..State::default()
         }
+    }
+
+    /// The buffer for a list, list item or quote, or `None` when too many are open. Each one adds a
+    /// prefix to every line inside it, so without a limit a small page could become a huge one.
+    fn prefixed(&self) -> Option<State> {
+        const MAX_PREFIX_LEVELS: usize = 20;
+        (self.prefix_levels < MAX_PREFIX_LEVELS).then(|| State {
+            prefix_levels: self.prefix_levels + 1,
+            ..self.nested()
+        })
     }
 
     fn ensure_newlines(&mut self, n: usize) {
@@ -630,13 +643,17 @@ fn emit_pre(el: ElementRef<'_>, state: &mut State) {
 }
 
 fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
+    let Some(inner) = state.prefixed() else {
+        emit_without_prefix(el, state, 2);
+        return;
+    };
     let in_list = state.list.is_some();
     // Only a list that starts at 1 may follow the item's text without a blank line.
     let tight =
         (in_list || state.in_list_item) && !matches!(kind, ListKind::Ordered(start) if start != 1);
     let mut inner = State {
         list: Some(kind),
-        ..state.nested()
+        ..inner
     };
     emit_children(el, &mut inner);
     state.ensure_newlines(if tight { 1 } else { 2 });
@@ -647,9 +664,13 @@ fn emit_list(el: ElementRef<'_>, state: &mut State, kind: ListKind) {
 }
 
 fn emit_li(el: ElementRef<'_>, state: &mut State) {
+    let Some(inner) = state.prefixed() else {
+        emit_without_prefix(el, state, 1);
+        return;
+    };
     let mut inner = State {
         in_list_item: true,
-        ..state.nested()
+        ..inner
     };
     emit_children(el, &mut inner);
     let content = finalize(inner.buf);
@@ -667,11 +688,20 @@ fn emit_li(el: ElementRef<'_>, state: &mut State) {
 }
 
 fn emit_blockquote(el: ElementRef<'_>, state: &mut State) {
-    let mut inner = state.nested();
+    let Some(mut inner) = state.prefixed() else {
+        emit_without_prefix(el, state, 2);
+        return;
+    };
     emit_children(el, &mut inner);
     state.ensure_newlines(2);
     push_lines(state, &finalize(inner.buf), "> ", "> ");
     state.ensure_newlines(2);
+}
+
+fn emit_without_prefix(el: ElementRef<'_>, state: &mut State, newlines: usize) {
+    state.ensure_newlines(newlines);
+    emit_children(el, state);
+    state.ensure_newlines(newlines);
 }
 
 fn push_lines(state: &mut State, content: &str, first: &str, rest: &str) {
@@ -1140,6 +1170,39 @@ mod tests {
         let result = md("<pre>line1\nline2\n</pre>");
         assert!(result.contains("line1"), "pre content should be emitted");
         assert!(result.contains("line2"), "pre content should be emitted");
+    }
+
+    #[test]
+    fn deep_nesting_keeps_text_without_multiplying_it() {
+        for (open, close) in [
+            ("<ul><li>", "</li></ul>"),
+            ("<ol start=\"999999999\"><li>", "</li></ol>"),
+            ("<blockquote>", "</blockquote>"),
+        ] {
+            let lines = "a<br>".repeat(2_000);
+            let nested = |depth: usize| {
+                md(&format!(
+                    "{}{lines}{}",
+                    open.repeat(depth),
+                    close.repeat(depth)
+                ))
+            };
+            let deep = nested(60);
+            assert_eq!(deep.matches('a').count(), 2_000, "{open}");
+            assert!(deep.len() <= nested(20).len(), "{open}: {}", deep.len());
+        }
+    }
+
+    #[test]
+    fn deepest_quote_stays_apart_from_the_text_around_it() {
+        let html = format!(
+            "{}<p>before</p><blockquote>quote</blockquote>after{}",
+            "<blockquote>".repeat(20),
+            "</blockquote>".repeat(20)
+        );
+        let blank = format!("\n{}\n", "> ".repeat(20).trim_end());
+        let parts: Vec<_> = md(&html).split(&blank).map(str::to_owned).collect();
+        assert_eq!(parts.len(), 3, "{parts:?}");
     }
 
     #[test]
